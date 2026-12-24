@@ -3,6 +3,7 @@ package ru.magicmc;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.Bukkit;
+import org.bukkit.Input;
 import org.bukkit.boss.BossBar;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
@@ -99,7 +100,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
 
     private ExecutorService databaseExecutor;
     private JdbcStorage storage;
-    private GiftConfig giftConfig;
+    private volatile GiftConfig giftConfig;
     private volatile boolean ready;
     private volatile boolean closing;
     private volatile String startupFailure;
@@ -166,6 +167,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         if (activityTask != null) activityTask.cancel();
         if (cleanupTask != null) cleanupTask.cancel();
         if (animator != null) animator.stop();
+        closeGiftViews();
         if (databaseExecutor == null) return;
         List<ProgressWrite> progress = ready && currentRaffle != null ? captureProgress() : List.of();
         CountDownLatch flushCompleted = new CountDownLatch(1);
@@ -248,8 +250,8 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         if (closing || databaseExecutor == null) return;
         try {
             CompletableFuture.supplyAsync(() -> {
-                try { return operation.call(); }
-                catch (Exception e) { throw new CompletionException(e); }
+                try { storage.ensureConnected(); return operation.call(); }
+                catch (Exception e) { if (storage != null) storage.noteFailure(e); throw new CompletionException(e); }
             }, databaseExecutor).whenComplete((result, failure) -> {
                 Throwable cause = failure instanceof CompletionException && failure.getCause() != null ? failure.getCause() : failure;
                 onMain(() -> { if (!closing) callback.accept(result, cause); });
@@ -301,7 +303,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             return true;
         }
         if (args.length < 2) {
-            send(sender, "&eКоманды: info, participants, contact, draw, results, reload, reset, delivered.");
+            send(sender, "&eКоманды: info, participants, contact, draw, results, reload, reset, delivered, reviewed.");
             return true;
         }
         String action = args[1].toLowerCase(Locale.ROOT);
@@ -314,6 +316,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             case "reload" -> adminReload(sender);
             case "reset" -> adminReset(sender, args.length > 2 && args[2].equalsIgnoreCase("confirm"));
             case "delivered" -> adminDelivered(sender, args);
+            case "reviewed" -> adminReviewed(sender, args);
             default -> send(sender, "&cНеизвестная команда. Используйте &f/gift admin&c.");
         }
         return true;
@@ -341,9 +344,10 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         String id = currentRaffle.id();
         db(() -> storage.getOverview(id, UUID.randomUUID()), (overview, error) -> {
             if (error != null || overview == null) { send(sender, "&cНе удалось получить статистику."); return; }
-            send(sender, "&b" + overview.raffle().name() + " &7— статус: &f" + statusLabel(overview.raffle().status()));
+            send(sender, "&b" + overview.raffle().name() + " &7— статус: &f" + statusLabel(overview.raffle()));
             send(sender, "&7Участников: &f" + overview.participantCount() + "&7, билетов: &f" + overview.totalTickets());
             send(sender, "&7Окончание: &f" + formatDate(overview.raffle().endsAt()));
+            send(sender, "&7ID раунда: &f" + overview.raffle().id());
         });
     }
 
@@ -366,9 +370,10 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             send(sender, "&cКонтакты можно просматривать только игроку в личном сообщении, не из консоли.");
             return;
         }
-        if (args.length < 3) { send(sender, "&eИспользование: /gift admin contact <игрок>"); return; }
-        String id = currentRaffle.id();
+        if (args.length < 3) { send(sender, "&eИспользование: /gift admin contact <игрок> [ID раунда]"); return; }
+        String id = args.length > 3 ? args[3] : currentRaffle.id();
         db(() -> storage.getContact(id, args[2]), (contact, error) -> {
+            if (!(sender instanceof Player recipient) || !recipient.isOnline() || !recipient.hasPermission("magicgift.admin.contact")) return;
             if (error != null) { send(sender, "&cНе удалось получить контакт."); return; }
             if (contact == null) { send(sender, "&7Контакт не найден или удалён игроком."); return; }
             send(sender, "&7Контакт участника &f" + args[2] + "&7: &b" + contact);
@@ -383,6 +388,10 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             return;
         }
         if (!currentRaffle.status().equals("OPEN")) { send(sender, "&cТекущий раунд уже завершён. Создайте новый через reset."); return; }
+        if (System.currentTimeMillis() < currentRaffle.endsAt()) {
+            send(sender, "&cРозыгрыш можно зафиксировать только после " + formatDate(currentRaffle.endsAt()) + ".");
+            return;
+        }
         if (!confirm) {
             requestConfirmation(sender, "draw", "&eДля фиксации результатов повторите &f/gift admin draw confirm&e в течение 30 секунд.");
             return;
@@ -416,7 +425,12 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             if (error != null) { send(sender, "&cНе удалось загрузить историю."); return; }
             if (results.isEmpty()) { send(sender, "&7История победителей пока пуста."); return; }
             send(sender, "&bПоследние результаты MagicGift:");
+            String shownRound = null;
             for (JdbcStorage.ResultRow row : results) {
+                if (!row.raffleId().equals(shownRound)) {
+                    shownRound = row.raffleId();
+                    send(sender, "&8ID раунда: &7" + shownRound);
+                }
                 send(sender, "&7" + row.raffleName() + " — &e" + row.place() + " место: &f" +
                         (row.winnerName() == null ? "без победителя" : row.winnerName()) + " &7(" + row.title() +
                         "; выдача: " + deliveryLabel(row.deliveryState()) + ")");
@@ -458,28 +472,49 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             roundActionPending = false;
             if (error != null || raffle == null) {
                 markProgressDirty(progress);
-                send(sender, "&cПрогресс не сохранён или новый раунд не создан. Старый раунд не был сброшен.");
+                send(sender, "&cНовый раунд не создан. Открытый раунд с участниками нельзя сбросить; проверьте состояние и БД.");
                 return;
             }
             animator.stop();
-            currentRaffle = raffle;
-            activitySessions.clear();
+            closeGiftViews();
+            pendingContacts.clear();
             consent.clear();
             participationState.clear();
+            currentRaffle = raffle;
+            activitySessions.clear();
             send(sender, "&aПредыдущий раунд архивирован. Создан новый: &f" + raffle.name());
         });
     }
 
     private void adminDelivered(CommandSender sender, String[] args) {
         if (!require(sender, "magicgift.admin.reward") || !requireReady(sender) || currentRaffle == null) return;
-        if (args.length < 3) { send(sender, "&eИспользование: /gift admin delivered <место>"); return; }
+        if (args.length < 3) { send(sender, "&eИспользование: /gift admin delivered <место> [ID раунда]"); return; }
         int place;
         try { place = Integer.parseInt(args[2]); }
         catch (NumberFormatException e) { send(sender, "&cМесто должно быть числом."); return; }
-        String id = currentRaffle.id();
+        String id = args.length > 3 ? args[3] : currentRaffle.id();
         db(() -> storage.markManualDelivered(id, place), (updated, error) -> {
             if (error != null || !Boolean.TRUE.equals(updated)) { send(sender, "&cРучной приз не найден или уже отмечен."); return; }
             send(sender, "&aВыдача " + place + " места отмечена.");
+        });
+    }
+
+    private void adminReviewed(CommandSender sender, String[] args) {
+        if (!require(sender, "magicgift.admin.reward") || !requireReady(sender) || currentRaffle == null) return;
+        if (args.length < 5 || !args[4].equalsIgnoreCase("confirm")) {
+            send(sender, "&eПроверьте фактическую выдачу. /gift admin reviewed <место> <номер команды с 1> confirm [ID раунда]");
+            return;
+        }
+        int place;
+        int index;
+        try { place = Integer.parseInt(args[2]); index = Integer.parseInt(args[3]) - 1; }
+        catch (NumberFormatException e) { send(sender, "&cУкажите числовые место и номер команды."); return; }
+        if (place < 1 || index < 0) { send(sender, "&cМесто и номер команды должны начинаться с 1."); return; }
+        String id = args.length > 5 ? args[5] : currentRaffle.id();
+        db(() -> storage.confirmReviewedCommand(id, place, index), (updated, error) -> {
+            if (error != null || !Boolean.TRUE.equals(updated)) { send(sender, "&cКоманда не найдена или не требует проверки."); return; }
+            send(sender, "&aФактическая выдача отмечена. Проверенная команда не будет исполнена повторно.");
+            dispatchPrize(id, place);
         });
     }
 
@@ -495,6 +530,21 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         AdminConfirmation confirmation = confirmations.remove(key);
         return confirmation != null && confirmation.action().equals(action) && currentRaffle != null
                 && confirmation.raffleId().equals(currentRaffle.id()) && System.nanoTime() <= confirmation.expiresAtNanos();
+    }
+
+    private void closeGiftViews() {
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            var view = player.getOpenInventory();
+            AnvilView anvil = activeAnvils.remove(player.getUniqueId());
+            if (anvil != null) {
+                anvil.getTopInventory().clear();
+                if (view == anvil) player.closeInventory();
+            }
+            if (view.getTopInventory().getHolder() instanceof GiftHolder) player.closeInventory();
+        }
+        editingContacts.clear();
+        anvilOpenPending.clear();
+        pendingContacts.clear();
     }
 
     private void openMain(Player player) { openMain(player, false); }
@@ -515,6 +565,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         db(() -> storage.getOverview(id, uuid), (overview, error) -> {
             menuLoads.remove(uuid);
             if (error != null || overview == null || !player.isOnline()) { if (player.isOnline()) send(player, "&cНе удалось открыть меню розыгрыша."); return; }
+            if (currentRaffle == null || !id.equals(currentRaffle.id())) return;
             if (overview.hasContact()) consent.putIfAbsent(uuid, true);
             if (overview.self() != null && !activitySessions.containsKey(uuid)) startActivitySession(player, overview);
             renderMain(player, overview);
@@ -522,12 +573,12 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
     }
 
     private void renderMain(Player player, JdbcStorage.Overview overview) {
-        GiftHolder holder = new GiftHolder(HolderKind.MAIN, player.getUniqueId());
+        GiftHolder holder = new GiftHolder(HolderKind.MAIN, player.getUniqueId(), overview.raffle().id());
         Inventory inventory = Bukkit.createInventory(holder, 54, legacy(giftConfig.menuTitle()));
         holder.inventory = inventory;
         fillBackground(inventory);
         setItem(inventory, 4, menuMaterial("raffle", Material.NETHER_STAR), "&b" + overview.raffle().name(),
-                List.of("&7Статус: &f" + statusLabel(overview.raffle().status()), "&7Окончание: &f" + formatDate(overview.raffle().endsAt())));
+                List.of("&7Статус: &f" + statusLabel(overview.raffle()), "&7Окончание: &f" + formatDate(overview.raffle().endsAt())));
         List<JdbcStorage.Prize> prizes = overview.prizes().stream().sorted(Comparator.comparingInt(JdbcStorage.Prize::place)).toList();
         int[] prizeSlots = {10, 11, 12, 13, 14, 15, 16};
         if (prizes.size() > prizeSlots.length) send(player, "&eВ GUI отображаются первые 7 призов. Для большего числа призов потребуется расширить меню.");
@@ -558,9 +609,9 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                 ? (totalTickets > 0 ? String.format(Locale.ROOT, "%.2f%%", ownTickets * 100.0 / totalTickets) : "нет билетов")
                 : "результаты зафиксированы";
         List<String> chanceLore = overview.raffle().status().equals("OPEN")
-                ? List.of("&7Расчёт: ваши билеты / билеты участников", "&7следующего ещё не разыгранного приза.")
+                ? List.of("&7Расчёт: ваши билеты / билеты участников", "&7Шанс на первое место при текущих билетах.")
                 : List.of("&7Победители уже зафиксированы.");
-        setItem(inventory, 24, menuMaterial("chance", Material.FIREWORK_ROCKET), "&dШанс на следующий приз: &f" + chance,
+        setItem(inventory, 24, menuMaterial("chance", Material.FIREWORK_ROCKET), "&dШанс на 1 место: &f" + chance,
                 chanceLore);
         int percent = interval <= 0 ? 0 : (int) Math.min(100, progress.remainderMillis() * 100.0 / interval);
         setItem(inventory, 28, menuMaterial("progress", Material.CLOCK), "&eДо следующего билета",
@@ -572,10 +623,10 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                 List.of(overview.hasContact() ? "&aКонтакт сохранён" : "&7Контакт не задан", "&7Нажмите, чтобы ввести или изменить его через наковальню."));
         setItem(inventory, 40, menuMaterial(consentGiven ? "consent-yes" : "consent-no", consentGiven ? Material.LIME_DYE : Material.GRAY_DYE),
                 consentGiven ? "&aСогласие на обработку контакта: да" : "&cСогласие на обработку контакта: нет",
-                List.of("&7Для участия нужен сохранённый контакт", "&7и согласие на связь с победителем.", "&eНажмите, чтобы изменить согласие."));
+                List.of("&7Контакт нужен для связи с победителем.", "&7Хранится до " + giftConfig.contactRetentionDays() + " дней.", "&7Отозвать согласие можно здесь.", "&eНажмите, чтобы изменить согласие."));
         participationState.put(player.getUniqueId(), self != null);
         if (self == null) {
-            boolean open = overview.raffle().status().equals("OPEN");
+            boolean open = registrationOpen(overview.raffle());
             setItem(inventory, 42, menuMaterial(open ? "join" : "closed", open ? Material.EMERALD : Material.BARRIER),
                     open ? "&aУчаствовать в розыгрыше" : "&7Регистрация закрыта",
                     List.of(open ? (overview.hasContact() ? "&7Нажмите, чтобы зарегистрироваться." : "&cСначала сохраните контакт.") : "&7Новый участник уже не может присоединиться."));
@@ -614,8 +665,9 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
     }
 
     private void openContactConfirmation(Player player, String contact) {
+        if (currentRaffle == null || roundActionPending) return;
         pendingContacts.put(player.getUniqueId(), contact);
-        GiftHolder holder = new GiftHolder(HolderKind.CONTACT_CONFIRM, player.getUniqueId());
+        GiftHolder holder = new GiftHolder(HolderKind.CONTACT_CONFIRM, player.getUniqueId(), currentRaffle.id());
         Inventory inventory = Bukkit.createInventory(holder, 27, legacy("&5Подтверждение контакта"));
         holder.inventory = inventory;
         fillBackground(inventory);
@@ -626,6 +678,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
     }
 
     private void handleMainClick(Player player, int slot) {
+        if (roundActionPending) { send(player, "&eРаунд фиксируется. Попробуйте через несколько секунд."); return; }
         UUID uuid = player.getUniqueId();
         if (slot == 38) {
             if (!anvilOpenPending.add(uuid)) return;
@@ -657,6 +710,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             String id = currentRaffle.id();
             db(() -> storage.withdraw(id, uuid), (result, error) -> {
                 participantActionsPending.remove(uuid);
+                if (!player.isOnline() || currentRaffle == null || !id.equals(currentRaffle.id())) return;
                 if (error != null) {
                     consent.put(uuid, true);
                     participationState.put(uuid, wasParticipating);
@@ -682,6 +736,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                 if (previousSession != null) pauseSession(previousSession, System.nanoTime());
                 db(() -> storage.withdraw(id, uuid), (result, error) -> {
                     participantActionsPending.remove(uuid);
+                    if (!player.isOnline() || currentRaffle == null || !id.equals(currentRaffle.id())) return;
                     if (error != null) {
                         if (previousSession != null && player.isOnline()) {
                             previousSession.finalizing = false;
@@ -691,7 +746,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                         send(player, "&cНе удалось удалить участие.");
                     }
                     else {
-                        participationState.put(uuid, !currentRaffle.status().equals("OPEN"));
+                        participationState.put(uuid, result == JdbcStorage.WithdrawResult.CONTACT_REMOVED);
                         consent.remove(uuid);
                         send(player, result == JdbcStorage.WithdrawResult.CONTACT_REMOVED
                                 ? "&eКонтакт удалён. Уже зафиксированный результат раунда сохранён."
@@ -700,12 +755,14 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                     openMainForced(player);
                 });
             } else if (consent.getOrDefault(uuid, false)) {
+                if (!registrationOpen(currentRaffle)) { participantActionsPending.remove(uuid); send(player, "&cРегистрация закрыта."); return; }
                 String playerName = player.getName();
                 db(() -> {
                     boolean registered = storage.register(id, uuid, playerName);
                     return registered ? storage.getOverview(id, uuid) : null;
                 }, (overview, error) -> {
                     participantActionsPending.remove(uuid);
+                    if (!player.isOnline() || currentRaffle == null || !id.equals(currentRaffle.id())) return;
                     if (error != null || overview == null || overview.self() == null) {
                         send(player, "&cДля участия нужен подтверждённый контакт и открытый раунд.");
                     } else {
@@ -738,8 +795,9 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         for (ActivitySession session : new ArrayList<>(activitySessions.values())) {
             Player player = Bukkit.getPlayer(session.uuid);
             if (player == null || !player.isOnline()) {
-                if (session.dirty && session.pendingWrites == 0 && !session.finalizing) {
-                    persistFinalSnapshot(session, checkpointSession(session, now));
+                if (session.pendingWrites == 0 && !session.finalizing) {
+                    if (session.dirty) persistFinalSnapshot(session, checkpointSession(session, now));
+                    else activitySessions.remove(session.uuid, session);
                 }
                 continue;
             }
@@ -863,7 +921,8 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
     }
 
     private void startActivitySession(Player player, JdbcStorage.Overview overview) {
-        if (overview.self() == null || currentRaffle == null || !currentRaffle.status().equals("OPEN") || !worldAllowed(player)) return;
+        if (overview.self() == null || !player.isOnline() || currentRaffle == null || !currentRaffle.id().equals(overview.raffle().id())
+                || !registrationOpen(currentRaffle) || !worldAllowed(player) || activitySessions.containsKey(player.getUniqueId())) return;
         long interval = overview.raffle().intervalMillis();
         ActivitySession session = new ActivitySession(overview.raffle().id(), player.getUniqueId(), player.getName(),
                 new ActivityTracker(overview.self().activeMillis(), giftConfig.afkTimeoutMillis(), interval,
@@ -892,7 +951,6 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             existing.finalizingWriteSucceeded = false;
         }
         if (!sessionLoads.add(uuid)) return;
-        boolean hasExistingSession = existing != null;
         String raffleId = currentRaffle.id();
         db(() -> storage.getOverview(raffleId, uuid), (overview, error) -> {
             sessionLoads.remove(uuid);
@@ -901,7 +959,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             if (overview.hasContact()) consent.put(uuid, true);
             else consent.remove(uuid);
             participationState.put(uuid, overview.self() != null);
-            if (overview.self() != null && !hasExistingSession) startActivitySession(player, overview);
+            if (overview.self() != null && !activitySessions.containsKey(uuid)) startActivitySession(player, overview);
             else if (overview.self() == null) activitySessions.remove(uuid);
         });
     }
@@ -952,6 +1010,13 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             session.signalGate.reset(position(event.getTo()));
             return;
         }
+        Input input = player.getCurrentInput();
+        if (!input.isForward() && !input.isBackward() && !input.isLeft() && !input.isRight() && !input.isJump()) {
+            // Passive transport (water, knockback, vehicles without input) is not activity.
+            // Don't reset reversal history on a camera-only packet.
+            if (step > 0) session.signalGate.reanchor(position(event.getTo()));
+            return;
+        }
         if (canSignal(player) && session.signalGate.acceptMovement(position(event.getTo()), System.nanoTime())) signal(player, Signal.MOVE);
     }
 
@@ -976,7 +1041,16 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
     public void onConsume(PlayerItemConsumeEvent event) { signalAction(event.getPlayer(), Signal.INTERACT, ActivitySignalGate.Action.INTERACTION, "consume:" + event.getItem().getType()); }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void onFish(PlayerFishEvent event) { signalAction(event.getPlayer(), Signal.INTERACT, ActivitySignalGate.Action.INTERACTION, "fish:" + blockKey(event.getHook().getLocation().getBlock())); }
+    public void onFish(PlayerFishEvent event) {
+        // BITE/LURED are server-side progress, not player actions. A real catch is productive even at the same spot.
+        switch (event.getState()) {
+            case CAUGHT_FISH, CAUGHT_ENTITY -> signalAction(event.getPlayer(), Signal.INTERACT, ActivitySignalGate.Action.INTERACTION,
+                    "catch:" + event.getHook().getUniqueId());
+            case FISHING, REEL_IN, FAILED_ATTEMPT, IN_GROUND -> signalAction(event.getPlayer(), Signal.INTERACT,
+                    ActivitySignalGate.Action.INTERACTION, "fish:" + blockKey(event.getHook().getLocation().getBlock()));
+            default -> { }
+        }
+    }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onCraft(CraftItemEvent event) {
@@ -1056,7 +1130,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         }
         if (!(event.getView().getTopInventory().getHolder() instanceof GiftHolder holder)) return;
         event.setCancelled(true);
-        if (!holder.owner.equals(uuid) || event.getRawSlot() < 0 || event.getRawSlot() >= event.getView().getTopInventory().getSize()) return;
+        if (!holder.owner.equals(uuid) || currentRaffle == null || !holder.raffleId.equals(currentRaffle.id()) || event.getRawSlot() < 0 || event.getRawSlot() >= event.getView().getTopInventory().getSize()) return;
         if (holder.kind == HolderKind.MAIN) handleMainClick(player, event.getRawSlot());
         else if (holder.kind == HolderKind.CONTACT_CONFIRM) {
             if (event.getRawSlot() == 11) savePendingContact(player);
@@ -1086,12 +1160,14 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
 
     private void savePendingContact(Player player) {
         UUID uuid = player.getUniqueId();
+        if (roundActionPending) { send(player, "&eРаунд фиксируется, попробуйте позже."); return; }
         String value = pendingContacts.remove(uuid);
         if (value == null || currentRaffle == null || !ready) { send(player, "&cКонтакт не найден, введите его повторно."); return; }
         if (!consent.getOrDefault(uuid, false)) { send(player, "&cПеред сохранением нужно дать согласие в меню."); openMainForced(player); return; }
         String id = currentRaffle.id();
         String playerName = player.getName();
         db(() -> { storage.saveContact(id, uuid, playerName, value); return storage.getOverview(id, uuid); }, (overview, error) -> {
+            if (!player.isOnline() || currentRaffle == null || !id.equals(currentRaffle.id())) return;
             if (error != null || overview == null) send(player, "&cНе удалось сохранить контакт.");
             else send(player, "&aКонтакт сохранён. Участие можно включить в меню.");
             if (player.isOnline()) openMainForced(player);
@@ -1125,9 +1201,13 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                 getLogger().warning("Команда выдачи MagicGift завершилась исключением (" + e.getClass().getSimpleName() + ")");
             }
             boolean dispatched = sent;
-            dbRun(() -> { storage.finishCommand(claim, dispatched); return null; });
-            if (!dispatched) notifyAdmins("&cMagicGift: автоматическая выдача " + place + " места требует проверки в /gift admin results.");
-            else dispatchPrize(raffleId, place);
+            db(() -> { storage.finishCommand(claim, dispatched); return null; }, (ignored, finishError) -> {
+                if (finishError != null || !dispatched) {
+                    notifyAdmins("&cMagicGift: автоматическая выдача " + place + " места требует проверки в /gift admin results.");
+                    return;
+                }
+                dispatchPrize(raffleId, place);
+            });
         });
     }
 
@@ -1157,8 +1237,16 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         inventory.setItem(slot, item);
     }
 
-    private String statusLabel(String status) {
-        return switch (status) { case "OPEN" -> "приём участников"; case "DRAWING" -> "идёт розыгрыш"; case "COMPLETED" -> "завершён"; case "ARCHIVED" -> "архивирован"; default -> status; };
+    private boolean registrationOpen(JdbcStorage.Raffle raffle) {
+        long now = System.currentTimeMillis();
+        return raffle != null && raffle.status().equals("OPEN") && now >= raffle.startsAt() && now < raffle.endsAt();
+    }
+
+    private String statusLabel(JdbcStorage.Raffle raffle) {
+        if (raffle.status().equals("OPEN") && !registrationOpen(raffle)) {
+            return System.currentTimeMillis() < raffle.startsAt() ? "ещё не начался" : "приём завершён, ожидание розыгрыша";
+        }
+        return switch (raffle.status()) { case "OPEN" -> "приём участников"; case "DRAWING" -> "идёт розыгрыш"; case "COMPLETED" -> "завершён"; case "ARCHIVED" -> "архивирован"; default -> raffle.status(); };
     }
 
     private String deliveryLabel(String state) {
@@ -1169,7 +1257,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             case "NEEDS_REVIEW" -> "нужна проверка администратора";
             case "CLAIMED" -> "статус выдачи не подтверждён";
             case "PENDING" -> "ожидает выдачи";
-            case "DISPATCHED" -> "команда выполнена";
+            case "DISPATCHED" -> "команда передана серверу / проверена";
             case "NO_COMMAND" -> "команды не настроены";
             case "NO_WINNER" -> "победителя нет";
             default -> state;
@@ -1177,7 +1265,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
     }
 
     private String formatDate(long epochMillis) {
-        return Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()).format(DATE_FORMAT);
+        return Instant.ofEpochMilli(epochMillis).atZone(ZoneId.of("Europe/Moscow")).format(DATE_FORMAT);
     }
 
     private String duration(long millis) {
@@ -1191,6 +1279,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
     private final class RaffleAnimator {
         private BossBar bar;
         private boolean active;
+        private boolean resuming;
         private String raffleId;
         private List<String> entrantNames = List.of();
         private Map<Integer, List<String>> candidatesByPrize = Map.of();
@@ -1220,10 +1309,12 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         }
 
         void resume(String id) {
-            if (active) return;
+            if (active || resuming) return;
+            resuming = true;
             db(() -> storage.startDraw(id), (state, error) -> {
+                resuming = false;
                 if (error != null || state == null) { send(Bukkit.getConsoleSender(), "&cНе удалось восстановить рулетку."); return; }
-                start(state);
+                if (currentRaffle != null && id.equals(currentRaffle.id())) start(state);
             });
         }
 
@@ -1253,7 +1344,10 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             bar.setTitle(ChatColor.translateAlternateColorCodes('&', "&d" + prize.place() + " место: &f" + prize.title() + " &8| &b" + shown));
             bar.setProgress(Math.max(0.0, 1.0 - (double) frame / frames));
             String sound = frame % 2 == 0 ? giftConfig.rouletteSound() : "minecraft:block.note_block.pling";
-            for (Player player : Bukkit.getOnlinePlayers()) player.playSound(player.getLocation(), sound, SoundCategory.MASTER, 0.45f, 0.75f + frame * 0.018f, animationRandom.nextLong());
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                try { player.playSound(player.getLocation(), sound, SoundCategory.MASTER, 0.45f, 0.75f + frame * 0.018f, animationRandom.nextLong()); }
+                catch (IllegalArgumentException ignored) { /* Audio is cosmetic; the draw must continue. */ }
+            }
             double weight = 1 + 8 * Math.pow((double) frame / (frames - 1), 3);
             long delay = Math.max(1, Math.round(durationTicks * weight / totalWeight));
             currentTask = Bukkit.getScheduler().runTaskLater(Main.this,
@@ -1275,14 +1369,16 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                     broadcast(PREFIX + "&6" + prize.place() + " место: &f" + decided.winnerName() + " &7получает &e" + prize.title() + "&7!");
                     Player winner = Bukkit.getPlayer(UUID.fromString(decided.winnerUuid()));
                     if (winner != null) {
-                        winner.playSound(winner.getLocation(), giftConfig.winSound(), SoundCategory.MASTER, 1.0f, 1.0f, animationRandom.nextLong());
-                        Particle particle = giftConfig.particle();
-                        if (particle != null) winner.spawnParticle(particle, winner.getLocation().add(0, 1.2, 0), giftConfig.particleCount(), 0.8, 1.0, 0.8);
+                        try {
+                            winner.playSound(winner.getLocation(), giftConfig.winSound(), SoundCategory.MASTER, 1.0f, 1.0f, animationRandom.nextLong());
+                            Particle particle = giftConfig.particle();
+                            if (particle != null) winner.spawnParticle(particle, winner.getLocation().add(0, 1.2, 0), giftConfig.particleCount(), 0.8, 1.0, 0.8);
+                        } catch (RuntimeException ex) { getLogger().warning("Не удалось показать визуальный эффект MagicGift"); }
                     }
                     if (!prize.manual()) dispatchPrize(raffleId, prize.place());
                 }
                 prizeIndex++;
-                Bukkit.getScheduler().runTaskLater(Main.this, this::animateNext, giftConfig.roulettePauseSeconds() * 20L);
+                currentTask = Bukkit.getScheduler().runTaskLater(Main.this, this::animateNext, giftConfig.roulettePauseSeconds() * 20L);
             });
         }
 
@@ -1335,8 +1431,9 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
     private static final class GiftHolder implements InventoryHolder {
         private final HolderKind kind;
         private final UUID owner;
+        private final String raffleId;
         private Inventory inventory;
-        private GiftHolder(HolderKind kind, UUID owner) { this.kind = kind; this.owner = owner; }
+        private GiftHolder(HolderKind kind, UUID owner, String raffleId) { this.kind = kind; this.owner = owner; this.raffleId = raffleId; }
         @Override public Inventory getInventory() { return inventory; }
     }
 
@@ -1367,12 +1464,16 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                 int place = number(map.get("place"), prizes.size() + 1);
                 String title = string(map.get("title"), "Приз " + place);
                 String icon = string(map.get("icon"), "PAPER");
-                if (Material.matchMaterial(icon) == null) throw new IllegalArgumentException("Неизвестная иконка приза: " + icon);
+                validateIcon(icon, "иконка приза");
                 String description = string(map.get("description"), "Новогодний приз MagicMC");
                 boolean manual = Boolean.parseBoolean(string(map.get("manual"), "false"));
                 List<String> commands = new ArrayList<>();
                 Object raw = map.get("commands");
                 if (raw instanceof List<?> list) for (Object entry : list) if (entry != null && !entry.toString().isBlank()) commands.add(entry.toString());
+                if (!manual && commands.isEmpty()) throw new IllegalArgumentException("Для автоматического приза " + place + " нужна команда");
+                if (commands.stream().anyMatch(command -> command.contains("\n") || command.contains("\r"))) {
+                    throw new IllegalArgumentException("Многострочная команда приза " + place);
+                }
                 prizes.add(new JdbcStorage.PrizeConfig(place, title, icon, description, manual, List.copyOf(commands)));
             }
             prizes.sort(Comparator.comparingInt(JdbcStorage.PrizeConfig::place));
@@ -1391,12 +1492,14 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                     Map.entry("refresh", "SUNFLOWER"));
             for (Map.Entry<String, String> entry : defaultIcons.entrySet()) {
                 String icon = config.getString("menu.icons." + entry.getKey(), entry.getValue());
-                if (Material.matchMaterial(icon) == null) throw new IllegalArgumentException("Неизвестная иконка меню: " + entry.getKey() + "=" + icon);
+                validateIcon(icon, "иконка меню " + entry.getKey());
                 menuIcons.put(entry.getKey(), icon);
             }
+            validateIcon(config.getString("menu.background", "BLACK_STAINED_GLASS_PANE"), "фон меню");
             Particle particle;
             try { particle = Particle.valueOf(config.getString("roulette.particle", "FIREWORK").toUpperCase(Locale.ROOT)); }
             catch (IllegalArgumentException e) { particle = null; }
+            if (particle != null && particle.getDataType() != Void.class) throw new IllegalArgumentException("roulette.particle требует дополнительных данных");
             BarColor barColor;
             BarStyle barStyle;
             try {
@@ -1419,15 +1522,22 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                         config.getString("menu.title", "&5✦ &bНовогодний розыгрыш &5✦"),
                         config.getString("menu.background", "BLACK_STAINED_GLASS_PANE"),
                         Map.copyOf(menuIcons),
-                        Math.max(2, config.getInt("roulette.duration-seconds", 8)),
-                        Math.max(1, config.getInt("roulette.pause-seconds", 3)),
+                        Math.clamp(config.getInt("roulette.duration-seconds", 8), 2, 120),
+                        Math.clamp(config.getInt("roulette.pause-seconds", 3), 1, 60),
                         barColor, barStyle,
                         revealOrder.equals("reverse"),
                         config.getString("roulette.sound", "minecraft:ui.button.click"),
                         config.getString("roulette.win-sound", "minecraft:entity.player.levelup"), particle,
-                        Math.max(1, config.getInt("roulette.particle-count", 60)), database, List.copyOf(prizes));
+                        Math.clamp(config.getInt("roulette.particle-count", 60), 1, 500), database, List.copyOf(prizes));
             } catch (java.time.format.DateTimeParseException e) {
                 throw new IllegalArgumentException("Даты starts-at и ends-at должны быть ISO-8601 с часовым поясом");
+            }
+        }
+
+        private static void validateIcon(String icon, String field) {
+            Material value = Material.matchMaterial(icon);
+            if (value == null || value.isAir() || !value.isItem()) {
+                throw new IllegalArgumentException("Некорректный материал: " + field + "=" + icon);
             }
         }
 

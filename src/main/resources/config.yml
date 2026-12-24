@@ -1,0 +1,109 @@
+# MagicGift — настройки новогоднего розыгрыша MagicMC.
+# Дата задаётся в ISO-8601 с часовым поясом. Укажите свои реальные даты до запуска.
+raffle:
+  name: "Новогодний розыгрыш MagicMC"
+  starts-at: "2026-12-23T00:00:00+03:00"
+  ends-at: "2027-01-01T00:00:00+03:00"
+  ticket-interval-seconds: 3600
+  tickets-per-interval: 1
+
+activity:
+  afk-timeout-seconds: 300
+  checkpoint-seconds: 20
+  movement-min-distance: 1.25
+  movement-cooldown-seconds: 3
+  action-cooldown-seconds: 2
+  # Пустой список означает все миры.
+  allowed-worlds: []
+
+privacy:
+  contact-retention-days: 90
+
+storage:
+  # sqlite, mysql или mariadb. Все операции JDBC выполняются в одном фоновом потоке.
+  type: sqlite
+  sqlite-file: magicgift.db
+  mysql:
+    host: 127.0.0.1
+    port: 3306
+    database: magicgift
+    username: magicgift
+    password: "CHANGE_ME"
+    use-ssl: true
+    connection-timeout-seconds: 5
+
+menu:
+  title: "&5✦ &bНовогодний розыгрыш &5✦"
+  background: BLACK_STAINED_GLASS_PANE
+  icons:
+    raffle: NETHER_STAR
+    tickets: SNOWBALL
+    participants: PLAYER_HEAD
+    chance: FIREWORK_ROCKET
+    progress: CLOCK
+    end-date: CLOCK
+    contact: WRITABLE_BOOK
+    consent-yes: LIME_DYE
+    consent-no: GRAY_DYE
+    join: EMERALD
+    closed: BARRIER
+    leave: BARRIER
+    refresh: SUNFLOWER
+
+roulette:
+  reveal-order: reverse
+  duration-seconds: 8
+  pause-seconds: 3
+  bar-color: PURPLE
+  bar-style: SOLID
+  sound: "minecraft:ui.button.click"
+  win-sound: "minecraft:entity.player.levelup"
+  particle: FIREWORK
+  particle-count: 60
+
+prizes:
+  - place: 1
+    title: "Лицензионный ключ Minecraft"
+    icon: ENCHANTED_GOLDEN_APPLE
+    description: "Ключ будет передан победителю лично"
+    manual: true
+    commands: []
+  - place: 2
+    title: "Лицензионный ключ Minecraft"
+    icon: ENCHANTED_GOLDEN_APPLE
+    description: "Ключ будет передан победителю лично"
+    manual: true
+    commands: []
+  - place: 3
+    title: "Лицензионный ключ Minecraft"
+    icon: ENCHANTED_GOLDEN_APPLE
+    description: "Ключ будет передан победителю лично"
+    manual: true
+    commands: []
+  - place: 4
+    title: "Король магов на 30 дней"
+    icon: NETHER_STAR
+    description: "Игровая группа на 30 дней"
+    manual: false
+    commands:
+      - "lp user {player} parent addtemp king 30d"
+  - place: 5
+    title: "Ведьмак на 30 дней"
+    icon: TOTEM_OF_UNDYING
+    description: "Игровая группа на 30 дней"
+    manual: false
+    commands:
+      - "lp user {player} parent addtemp witcher 30d"
+  - place: 6
+    title: "Маг на 30 дней"
+    icon: BLAZE_ROD
+    description: "Игровая группа на 30 дней"
+    manual: false
+    commands:
+      - "lp user {player} parent addtemp mage 30d"
+  - place: 7
+    title: "Косметика на 30 дней"
+    icon: FIREWORK_ROCKET
+    description: "Косметический набор на 30 дней"
+    manual: true
+    commands: []

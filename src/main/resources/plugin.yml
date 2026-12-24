@@ -1,0 +1,50 @@
+name: MagicGift
+version: 1.0.0
+main: ru.magicmc.Main
+description: Новогодние розыгрыши MagicMC
+author: MagicMC
+api-version: '26.1'
+commands:
+  gift:
+    description: Новогодний розыгрыш MagicMC
+    usage: /gift [admin]
+    permission: magicgift.use
+permissions:
+  magicgift.use:
+    description: Открывает меню MagicGift
+    default: true
+  magicgift.admin:
+    description: Общий доступ к администрированию MagicGift
+    default: op
+    children:
+      magicgift.admin.info: true
+      magicgift.admin.participants: true
+      magicgift.admin.draw: true
+      magicgift.admin.results: true
+      magicgift.admin.reload: true
+      magicgift.admin.reset: true
+      magicgift.admin.reward: true
+  magicgift.admin.info:
+    description: Просмотр статистики розыгрыша
+    default: op
+  magicgift.admin.participants:
+    description: Просмотр участников и билетов
+    default: op
+  magicgift.admin.contact:
+    description: Просмотр контакта участника лично в игре
+    default: op
+  magicgift.admin.draw:
+    description: Запуск розыгрыша
+    default: op
+  magicgift.admin.results:
+    description: Просмотр истории победителей
+    default: op
+  magicgift.admin.reload:
+    description: Перезагрузка настроек MagicGift
+    default: op
+  magicgift.admin.reset:
+    description: Архивация и создание нового розыгрыша
+    default: op
+  magicgift.admin.reward:
+    description: Отметка ручной выдачи приза
+    default: op

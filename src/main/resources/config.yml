@@ -51,6 +51,7 @@ menu:
     refresh: SUNFLOWER
 
 roulette:
+  # Меняет только порядок объявления; выбор победителей всегда с 1-го места.
   reveal-order: reverse
   duration-seconds: 8
   pause-seconds: 3
@@ -86,21 +87,21 @@ prizes:
     description: "Игровая группа на 30 дней"
     manual: false
     commands:
-      - "lp user {player} parent addtemp king 30d"
+      - "lp user {uuid} parent addtemp king 30d"
   - place: 5
     title: "Ведьмак на 30 дней"
     icon: TOTEM_OF_UNDYING
     description: "Игровая группа на 30 дней"
     manual: false
     commands:
-      - "lp user {player} parent addtemp witcher 30d"
+      - "lp user {uuid} parent addtemp witcher 30d"
   - place: 6
     title: "Маг на 30 дней"
     icon: BLAZE_ROD
     description: "Игровая группа на 30 дней"
     manual: false
     commands:
-      - "lp user {player} parent addtemp mage 30d"
+      - "lp user {uuid} parent addtemp mage 30d"
   - place: 7
     title: "Косметика на 30 дней"
     icon: FIREWORK_ROCKET

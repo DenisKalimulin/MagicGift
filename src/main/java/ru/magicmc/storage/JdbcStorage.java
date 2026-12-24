@@ -16,6 +16,9 @@ import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
 import java.security.SecureRandom;
+import java.time.Clock;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 
 /** JDBC store. The plugin calls every method on one serial background executor. */
 public final class JdbcStorage implements AutoCloseable {
@@ -24,8 +27,15 @@ public final class JdbcStorage implements AutoCloseable {
     private final boolean sqlite;
     private final SecureRandom secureRandom = new SecureRandom();
     private Connection connection;
+    private final Clock clock;
+    private long lastValidationNanos;
 
     public JdbcStorage(Path dataFolder, DatabaseSettings settings) throws Exception {
+        this(dataFolder, settings, Clock.systemUTC());
+    }
+
+    JdbcStorage(Path dataFolder, DatabaseSettings settings, Clock clock) throws Exception {
+        this.clock = Objects.requireNonNull(clock);
         Path folder = dataFolder.toAbsolutePath().normalize();
         Files.createDirectories(folder);
         properties = new Properties();
@@ -52,12 +62,31 @@ public final class JdbcStorage implements AutoCloseable {
 
     private void openConnection() throws SQLException {
         connection = DriverManager.getConnection(jdbcUrl, properties);
+        lastValidationNanos = System.nanoTime();
         if (sqlite) {
             try (Statement statement = connection.createStatement()) {
                 statement.execute("PRAGMA journal_mode=WAL");
                 statement.execute("PRAGMA busy_timeout=5000");
                 statement.execute("PRAGMA foreign_keys=ON");
             }
+        }
+    }
+
+    /** Called by the serial worker before a new operation. Never replay a failed write. */
+    public void ensureConnected() throws SQLException {
+        boolean validate = !sqlite && System.nanoTime() - lastValidationNanos >= TimeUnit.SECONDS.toNanos(15);
+        if (connection == null || connection.isClosed() || (validate && !connection.isValid(2))) {
+            if (connection != null) connection.close();
+            openConnection();
+        } else if (validate) {
+            lastValidationNanos = System.nanoTime();
+        }
+    }
+
+    /** A transport failure is ambiguous; validate the connection before the next operation, never replay this one. */
+    public void noteFailure(Exception exception) {
+        if (exception instanceof SQLException sql && sql.getSQLState() != null && sql.getSQLState().startsWith("08")) {
+            lastValidationNanos = System.nanoTime() - TimeUnit.SECONDS.toNanos(15);
         }
     }
 
@@ -85,6 +114,17 @@ public final class JdbcStorage implements AutoCloseable {
     public Raffle resetRaffle(String oldId, String name, long startsAt, long endsAt, long intervalMs,
                               long ticketsPerInterval, List<PrizeConfig> prizes) throws SQLException {
         return transaction(() -> {
+            Raffle old = getRaffle(oldId);
+            if (old == null) throw new IllegalStateException("Раунд не найден");
+            if (old.status().equals("OPEN")) {
+                try (PreparedStatement query = connection.prepareStatement(
+                        "SELECT 1 FROM mg_players WHERE raffle_id=? AND registered=1 LIMIT 1")) {
+                    query.setString(1, oldId);
+                    try (ResultSet rows = query.executeQuery()) {
+                        if (rows.next()) throw new IllegalStateException("Нельзя архивировать открытый раунд с зарегистрированными участниками");
+                    }
+                }
+            }
             try (PreparedStatement update = connection.prepareStatement(
                     "UPDATE mg_raffles SET status='ARCHIVED' WHERE id=? AND status NOT IN ('ARCHIVED','DRAWING')")) {
                 update.setString(1, oldId);
@@ -105,7 +145,7 @@ public final class JdbcStorage implements AutoCloseable {
             throw new IllegalArgumentException("Проверьте даты розыгрыша и период начисления билетов");
         }
         String id = UUID.randomUUID().toString();
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
         try (PreparedStatement insert = connection.prepareStatement(
                 "INSERT INTO mg_raffles (id,name,status,starts_at,ends_at,interval_ms,tickets_per_interval,created_at,drawn_at) VALUES (?,?,?,?,?,?,?,?,0)")) {
             insert.setString(1, id);
@@ -199,8 +239,8 @@ public final class JdbcStorage implements AutoCloseable {
 
     public void saveContact(String raffleId, UUID playerId, String playerName, String contact) throws SQLException {
         transaction(() -> {
-            requireOpenOrDrawing(raffleId);
-            long now = System.currentTimeMillis();
+            requireContactEditable(raffleId, playerId);
+            long now = clock.millis();
             try (PreparedStatement update = connection.prepareStatement(
                     "UPDATE mg_contacts SET contact_value=?,consent_at=?,updated_at=? WHERE raffle_id=? AND player_uuid=?")) {
                 update.setString(1, contact);
@@ -228,7 +268,7 @@ public final class JdbcStorage implements AutoCloseable {
     public boolean register(String raffleId, UUID playerId, String playerName) throws SQLException {
         return transaction(() -> {
             Raffle raffle = getRaffle(raffleId);
-            long now = System.currentTimeMillis();
+            long now = clock.millis();
             if (raffle == null || !raffle.status().equals("OPEN") || now < raffle.startsAt() || now >= raffle.endsAt()) return false;
             try (PreparedStatement contact = connection.prepareStatement("SELECT 1 FROM mg_contacts WHERE raffle_id=? AND player_uuid=? AND consent_at>0")) {
                 contact.setString(1, raffleId);
@@ -307,13 +347,13 @@ public final class JdbcStorage implements AutoCloseable {
     }
 
     public List<Participant> participants(String raffleId, int page, int pageSize) throws SQLException {
-        int offset = Math.max(0, page - 1) * pageSize;
+        long offset = Math.max(0L, (long) page - 1) * pageSize;
         List<Participant> result = new ArrayList<>();
         try (PreparedStatement query = connection.prepareStatement(
                 "SELECT player_uuid,player_name,active_ms,tickets FROM mg_players WHERE raffle_id=? AND registered=1 ORDER BY tickets DESC,player_name LIMIT ? OFFSET ?")) {
             query.setString(1, raffleId);
             query.setInt(2, pageSize);
-            query.setInt(3, offset);
+            query.setLong(3, offset);
             try (ResultSet rows = query.executeQuery()) {
                 while (rows.next()) result.add(new Participant(UUID.fromString(rows.getString(1)), rows.getString(2), rows.getLong(3), rows.getLong(4)));
             }
@@ -334,46 +374,39 @@ public final class JdbcStorage implements AutoCloseable {
         return startDraw(raffleId, false);
     }
 
-    /** Locks and persists all winners in the same order in which prizes will be revealed. */
+    /** Selects winners in prize rank order, then persists an independent announcement order. */
     public DrawState startDraw(String raffleId, boolean reverseRevealOrder) throws SQLException {
         return transaction(() -> {
             Raffle raffle = getRaffle(raffleId);
             if (raffle == null) throw new IllegalStateException("Розыгрыш не найден");
             if (raffle.status().equals("DRAWING") || raffle.status().equals("COMPLETED")) return new DrawState(raffle, listPrizes(raffleId, true), drawNames(raffleId));
             if (!raffle.status().equals("OPEN")) throw new IllegalStateException("Раунд нельзя запустить из состояния " + raffle.status());
+            if (clock.millis() < raffle.endsAt()) throw new IllegalStateException("Розыгрыш ещё не завершил приём участников");
             try (PreparedStatement update = connection.prepareStatement("UPDATE mg_raffles SET status='DRAWING',drawn_at=? WHERE id=? AND status='OPEN'")) {
-                update.setLong(1, System.currentTimeMillis());
+                update.setLong(1, clock.millis());
                 update.setString(2, raffleId);
                 if (update.executeUpdate() != 1) return new DrawState(getRaffle(raffleId), listPrizes(raffleId, true), drawNames(raffleId));
             }
             List<WeightedDraw.Candidate> candidates = new ArrayList<>();
             try (PreparedStatement query = connection.prepareStatement(
-                    "SELECT player_uuid,player_name,tickets FROM mg_players WHERE raffle_id=? AND registered=1 ORDER BY player_uuid")) {
+                    "SELECT p.player_uuid,p.player_name,p.tickets FROM mg_players p INNER JOIN mg_contacts c ON c.raffle_id=p.raffle_id AND c.player_uuid=p.player_uuid WHERE p.raffle_id=? AND p.registered=1 AND c.consent_at>0 ORDER BY p.player_uuid")) {
                 query.setString(1, raffleId);
                 try (ResultSet rows = query.executeQuery()) {
                     while (rows.next()) {
-                        String uuid = rows.getString(1);
-                        String name = rows.getString(2);
-                        long weight = rows.getLong(3);
-                        if (weight > 0) candidates.add(new WeightedDraw.Candidate(uuid, name, weight));
+                        candidates.add(new WeightedDraw.Candidate(rows.getString(1), rows.getString(2), rows.getLong(3)));
                     }
                 }
             }
-            try (PreparedStatement query = connection.prepareStatement(
-                    "SELECT player_uuid,player_name,tickets FROM mg_players WHERE raffle_id=? AND registered=1 ORDER BY player_uuid")) {
-                query.setString(1, raffleId);
-                try (ResultSet rows = query.executeQuery()) {
-                    while (rows.next()) {
-                        try (PreparedStatement insert = connection.prepareStatement(
-                                "INSERT INTO mg_draw_entries (raffle_id,player_uuid,player_name,tickets) VALUES (?,?,?,?)")) {
-                            insert.setString(1, raffleId);
-                            insert.setString(2, rows.getString(1));
-                            insert.setString(3, rows.getString(2));
-                            insert.setLong(4, rows.getLong(3));
-                            insert.executeUpdate();
-                        }
-                    }
+            try (PreparedStatement insert = connection.prepareStatement(
+                    "INSERT INTO mg_draw_entries (raffle_id,player_uuid,player_name,tickets) VALUES (?,?,?,?)")) {
+                for (WeightedDraw.Candidate candidate : candidates) {
+                    insert.setString(1, raffleId);
+                    insert.setString(2, candidate.uuid());
+                    insert.setString(3, candidate.name());
+                    insert.setLong(4, candidate.tickets());
+                    insert.addBatch();
                 }
+                insert.executeBatch();
             }
             int prizeCount = 0;
             try (PreparedStatement query = connection.prepareStatement("SELECT COUNT(*) FROM mg_prizes WHERE raffle_id=?")) {
@@ -382,11 +415,12 @@ public final class JdbcStorage implements AutoCloseable {
             }
             List<WeightedDraw.Candidate> winners = WeightedDraw.choose(candidates, prizeCount, secureRandom);
             for (int i = 0; i < prizeCount; i++) {
-                int place = reverseRevealOrder ? prizeCount - i : i + 1;
+                int place = i + 1;
+                int drawOrder = reverseRevealOrder ? prizeCount - 1 - i : i;
                 WeightedDraw.Candidate winner = i < winners.size() ? winners.get(i) : null;
                 try (PreparedStatement update = connection.prepareStatement(
                         "UPDATE mg_prizes SET draw_order=?,winner_uuid=?,winner_name=? WHERE raffle_id=? AND prize_no=?")) {
-                    update.setInt(1, i);
+                    update.setInt(1, drawOrder);
                     if (winner == null) {
                         update.setNull(2, java.sql.Types.VARCHAR);
                         update.setNull(3, java.sql.Types.VARCHAR);
@@ -434,7 +468,7 @@ public final class JdbcStorage implements AutoCloseable {
     public List<RewardRef> pendingRevealedRewards() throws SQLException {
         List<RewardRef> result = new ArrayList<>();
         try (PreparedStatement query = connection.prepareStatement(
-                "SELECT DISTINCT p.raffle_id,p.prize_no FROM mg_prizes p JOIN mg_prize_commands c ON c.raffle_id=p.raffle_id AND c.prize_no=p.prize_no WHERE p.reveal_state='REVEALED' AND p.manual=0 AND p.winner_uuid IS NOT NULL AND c.status='PENDING' ORDER BY p.raffle_id,p.prize_no");
+                "SELECT DISTINCT p.raffle_id,p.prize_no FROM mg_prizes p JOIN mg_prize_commands c ON c.raffle_id=p.raffle_id AND c.prize_no=p.prize_no WHERE p.reveal_state='REVEALED' AND p.manual=0 AND p.winner_uuid IS NOT NULL AND c.status='PENDING' AND NOT EXISTS (SELECT 1 FROM mg_prize_commands prev WHERE prev.raffle_id=c.raffle_id AND prev.prize_no=c.prize_no AND prev.command_index<c.command_index AND prev.status<>'DISPATCHED') ORDER BY p.raffle_id,p.prize_no");
              ResultSet rows = query.executeQuery()) {
             while (rows.next()) result.add(new RewardRef(rows.getString(1), rows.getInt(2)));
         }
@@ -489,7 +523,7 @@ public final class JdbcStorage implements AutoCloseable {
             int index;
             String command;
             try (PreparedStatement query = connection.prepareStatement(
-                    "SELECT command_index,command_text FROM mg_prize_commands WHERE raffle_id=? AND prize_no=? AND status='PENDING' ORDER BY command_index LIMIT 1")) {
+                    "SELECT c.command_index,c.command_text FROM mg_prize_commands c WHERE c.raffle_id=? AND c.prize_no=? AND c.status='PENDING' AND NOT EXISTS (SELECT 1 FROM mg_prize_commands prev WHERE prev.raffle_id=c.raffle_id AND prev.prize_no=c.prize_no AND prev.command_index<c.command_index AND prev.status<>'DISPATCHED') ORDER BY c.command_index LIMIT 1")) {
                 query.setString(1, raffleId);
                 query.setInt(2, place);
                 try (ResultSet rows = query.executeQuery()) { if (!rows.next()) return null; index = rows.getInt(1); command = rows.getString(2); }
@@ -512,13 +546,24 @@ public final class JdbcStorage implements AutoCloseable {
             update.setString(2, claim.raffleId());
             update.setInt(3, claim.place());
             update.setInt(4, claim.commandIndex());
-            update.executeUpdate();
+            if (update.executeUpdate() != 1) throw new IllegalStateException("Статус выдачи не удалось подтвердить");
         }
     }
 
     public int recoverClaimedCommands() throws SQLException {
         try (PreparedStatement update = connection.prepareStatement("UPDATE mg_prize_commands SET status='NEEDS_REVIEW' WHERE status='CLAIMED'")) {
             return update.executeUpdate();
+        }
+    }
+
+    /** An admin has verified the external effect; this never dispatches the command again. */
+    public boolean confirmReviewedCommand(String raffleId, int place, int index) throws SQLException {
+        try (PreparedStatement update = connection.prepareStatement(
+                "UPDATE mg_prize_commands SET status='DISPATCHED' WHERE raffle_id=? AND prize_no=? AND command_index=? AND status='NEEDS_REVIEW'")) {
+            update.setString(1, raffleId);
+            update.setInt(2, place);
+            update.setInt(3, index);
+            return update.executeUpdate() == 1;
         }
     }
 
@@ -581,11 +626,19 @@ public final class JdbcStorage implements AutoCloseable {
         });
     }
 
-    private void requireOpenOrDrawing(String raffleId) throws SQLException {
+    private void requireContactEditable(String raffleId, UUID playerId) throws SQLException {
         Raffle raffle = getRaffle(raffleId);
-        if (raffle == null || !(raffle.status().equals("OPEN") || raffle.status().equals("DRAWING"))) {
-            throw new IllegalStateException("Раунд уже завершён, контакт нельзя изменить");
+        if (raffle == null) throw new IllegalStateException("Раунд не найден");
+        if (raffle.status().equals("OPEN") || raffle.status().equals("DRAWING")) return;
+        try (PreparedStatement query = connection.prepareStatement(
+                "SELECT 1 FROM mg_prizes WHERE raffle_id=? AND winner_uuid=? AND manual=1 AND delivery_state='MANUAL_PENDING'")) {
+            query.setString(1, raffleId);
+            query.setString(2, playerId.toString());
+            try (ResultSet rows = query.executeQuery()) {
+                if (rows.next()) return;
+            }
         }
+        throw new IllegalStateException("Раунд завершён, контакт нельзя изменить");
     }
 
     private Raffle readRaffle(ResultSet rows) throws SQLException {

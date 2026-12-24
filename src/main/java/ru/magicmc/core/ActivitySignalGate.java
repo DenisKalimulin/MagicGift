@@ -81,14 +81,14 @@ public final class ActivitySignalGate {
         String normalizedTarget = target == null ? "" : target;
         String key = action.name() + ":" + normalizedTarget;
         Long sameTarget = normalizedTarget.isBlank() ? null : lastTargets.get(key);
-        if (sameTarget != null) {
-            lastTargets.put(key, nowNanos);
-            return false;
-        }
+        if (sameTarget != null) return false;
         lastActions.put(action, nowNanos);
         if (!normalizedTarget.isBlank()) lastTargets.put(key, nowNanos);
         return true;
     }
+
+    /** A passive displacement should not accumulate toward the next active move. */
+    public void reanchor(Position position) { movementAnchor = position; }
 
     public void reset(Position position) {
         movementAnchor = position;

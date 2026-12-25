@@ -9,6 +9,11 @@ public final class ActivitySignalGate {
     private final long movementCooldownNanos;
     private final long actionCooldownNanos;
     private final long repeatWindowNanos;
+    private final long stationaryCombatLimitNanos;
+    private final double combatResetDistanceSquared;
+    private long combatStartedAt = Long.MIN_VALUE;
+    private double combatTravelX;
+    private double combatTravelZ;
     private final Map<Action, Long> lastActions = new EnumMap<>(Action.class);
     private final Map<String, Long> lastTargets = new java.util.HashMap<>();
     private Position movementAnchor;
@@ -24,13 +29,23 @@ public final class ActivitySignalGate {
 
     public ActivitySignalGate(double minimumDistance, long movementCooldownMillis, long actionCooldownMillis,
                               long repeatWindowMillis, Position initialPosition) {
-        if (minimumDistance <= 0 || movementCooldownMillis < 0 || actionCooldownMillis < 0 || repeatWindowMillis <= 0) {
+        this(minimumDistance, movementCooldownMillis, actionCooldownMillis, repeatWindowMillis,
+                600_000, 8.0, initialPosition);
+    }
+
+    public ActivitySignalGate(double minimumDistance, long movementCooldownMillis, long actionCooldownMillis,
+                              long repeatWindowMillis, long stationaryCombatLimitMillis,
+                              double combatResetDistance, Position initialPosition) {
+        if (minimumDistance <= 0 || movementCooldownMillis < 0 || actionCooldownMillis < 0 || repeatWindowMillis <= 0
+                || stationaryCombatLimitMillis < 0 || !Double.isFinite(combatResetDistance) || combatResetDistance <= 0) {
             throw new IllegalArgumentException("Порог активности задан некорректно");
         }
         minimumDistanceSquared = minimumDistance * minimumDistance;
         movementCooldownNanos = Math.multiplyExact(movementCooldownMillis, 1_000_000L);
         actionCooldownNanos = Math.multiplyExact(actionCooldownMillis, 1_000_000L);
         repeatWindowNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(repeatWindowMillis);
+        stationaryCombatLimitNanos = Math.multiplyExact(stationaryCombatLimitMillis, 1_000_000L);
+        combatResetDistanceSquared = combatResetDistance * combatResetDistance;
         movementAnchor = initialPosition;
     }
 
@@ -58,7 +73,9 @@ public final class ActivitySignalGate {
                 lastDirectionX = directionX;
                 lastDirectionY = directionY;
                 lastDirectionZ = directionZ;
-                return reversalsInWindow < 2;
+                if (reversalsInWindow >= 2) return false;
+                recordActiveTravel(dx, dz);
+                return true;
             }
         }
         reversalsInWindow = 0;
@@ -67,7 +84,21 @@ public final class ActivitySignalGate {
         lastDirectionX = directionX;
         lastDirectionY = directionY;
         lastDirectionZ = directionZ;
+        recordActiveTravel(dx, dz);
         return true;
+    }
+
+    // Only accepted input-driven horizontal movement may rearm combat. Passive
+    // relocation and movement resets leave this budget intact; vertical jumps and
+    // short back-and-forth motion cannot accumulate net displacement.
+    private void recordActiveTravel(double dx, double dz) {
+        if (combatStartedAt == Long.MIN_VALUE) return;
+        combatTravelX += dx;
+        combatTravelZ += dz;
+        if (combatTravelX * combatTravelX + combatTravelZ * combatTravelZ >= combatResetDistanceSquared) {
+            combatStartedAt = Long.MIN_VALUE;
+            combatTravelX = combatTravelZ = 0;
+        }
     }
 
     public boolean acceptAction(Action action, long nowNanos) {
@@ -82,6 +113,12 @@ public final class ActivitySignalGate {
         String key = action.name() + ":" + normalizedTarget;
         Long sameTarget = normalizedTarget.isBlank() ? null : lastTargets.get(key);
         if (sameTarget != null) return false;
+        // A stream of new mob UUIDs is not evidence that the player is present.
+        // Repeated combat alone has a bounded active window until actual travel.
+        if (action == Action.COMBAT && stationaryCombatLimitNanos > 0) {
+            if (combatStartedAt == Long.MIN_VALUE) combatStartedAt = nowNanos;
+            else if (nowNanos - combatStartedAt >= stationaryCombatLimitNanos) return false;
+        }
         lastActions.put(action, nowNanos);
         if (!normalizedTarget.isBlank()) lastTargets.put(key, nowNanos);
         return true;

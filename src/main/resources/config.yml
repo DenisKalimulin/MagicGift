@@ -13,6 +13,11 @@ activity:
   movement-min-distance: 1.25
   movement-cooldown-seconds: 3
   action-cooldown-seconds: 2
+  # Ограничение однообразного боя без реального движения; 0 отключает проверку.
+  # После лимита перестаёт обновляться активность от ударов, затем истекает обычный AFK-таймер.
+  stationary-combat-limit-seconds: 600
+  # Реальное горизонтальное перемещение с вводом игрока, без пассивных толчков.
+  stationary-combat-reset-distance: 8.0
   # Пустой список означает все миры.
   allowed-worlds: []
 
@@ -47,7 +52,7 @@ menu:
     consent-no: GRAY_DYE
     join: EMERALD
     closed: BARRIER
-    leave: BARRIER
+    participating: EMERALD
     refresh: SUNFLOWER
 
 roulette:

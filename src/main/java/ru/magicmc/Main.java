@@ -20,6 +20,7 @@ import org.bukkit.entity.Projectile;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
@@ -48,6 +49,7 @@ import org.bukkit.scheduler.BukkitTask;
 import ru.magicmc.core.ActivityTracker;
 import ru.magicmc.core.ActivitySignalGate;
 import ru.magicmc.core.ContactValidator;
+import ru.magicmc.core.ParticipationSlot;
 import ru.magicmc.core.TicketProgress;
 import ru.magicmc.core.WeightedDraw;
 import ru.magicmc.storage.JdbcStorage;
@@ -623,17 +625,19 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                 List.of(overview.hasContact() ? "&aКонтакт сохранён" : "&7Контакт не задан", "&7Нажмите, чтобы ввести или изменить его через наковальню."));
         setItem(inventory, 40, menuMaterial(consentGiven ? "consent-yes" : "consent-no", consentGiven ? Material.LIME_DYE : Material.GRAY_DYE),
                 consentGiven ? "&aСогласие на обработку контакта: да" : "&cСогласие на обработку контакта: нет",
-                List.of("&7Контакт нужен для связи с победителем.", "&7Хранится до " + giftConfig.contactRetentionDays() + " дней.", "&7Отозвать согласие можно здесь.", "&eНажмите, чтобы изменить согласие."));
+                List.of("&7Контакт нужен для связи с победителем.", "&7Хранится до " + giftConfig.contactRetentionDays() + " дней.", "&7Отзыв согласия удалит контакт и участие, пока раунд открыт.", "&eНажмите, чтобы изменить согласие."));
         participationState.put(player.getUniqueId(), self != null);
-        if (self == null) {
-            boolean open = registrationOpen(overview.raffle());
-            setItem(inventory, 42, menuMaterial(open ? "join" : "closed", open ? Material.EMERALD : Material.BARRIER),
-                    open ? "&aУчаствовать в розыгрыше" : "&7Регистрация закрыта",
-                    List.of(open ? (overview.hasContact() ? "&7Нажмите, чтобы зарегистрироваться." : "&cСначала сохраните контакт.") : "&7Новый участник уже не может присоединиться."));
-        } else {
-            boolean open = overview.raffle().status().equals("OPEN");
-            setItem(inventory, 42, menuMaterial(open ? "leave" : "closed", Material.BARRIER), open ? "&cОтказаться от участия" : "&cУдалить контакт",
-                    List.of(open ? "&7До фиксации результатов билеты и контакт будут удалены." : "&7Сохранённый результат не изменится; контакт будет удалён."));
+        holder.participationSlot = ParticipationSlot.select(self != null, overview.raffle().status().equals("OPEN"),
+                registrationOpen(overview.raffle()));
+        switch (holder.participationSlot) {
+            case JOIN -> setItem(inventory, 42, menuMaterial("join", Material.EMERALD), "&aУчаствовать в розыгрыше",
+                    List.of(overview.hasContact() ? "&7Нажмите, чтобы зарегистрироваться." : "&cСначала сохраните контакт."));
+            case REGISTRATION_CLOSED -> setItem(inventory, 42, menuMaterial("closed", Material.BARRIER), "&7Регистрация закрыта",
+                    List.of("&7Новый участник уже не может присоединиться."));
+            case PARTICIPATING -> setItem(inventory, 42, menuMaterial("participating", Material.EMERALD), "&aВы участвуете в розыгрыше",
+                    List.of("&7Играйте и получайте билеты."));
+            case DELETE_CONTACT -> setItem(inventory, 42, menuMaterial("closed", Material.BARRIER), "&cУдалить контакт",
+                    List.of("&7Сохранённый результат не изменится; контакт будет удалён."));
         }
         setItem(inventory, 49, menuMaterial("refresh", Material.SUNFLOWER), "&eОбновить меню", List.of("&7Получить актуальные данные"));
         player.openInventory(inventory);
@@ -677,7 +681,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         player.openInventory(inventory);
     }
 
-    private void handleMainClick(Player player, int slot) {
+    private void handleMainClick(Player player, int slot, GiftHolder holder) {
         if (roundActionPending) { send(player, "&eРаунд фиксируется. Попробуйте через несколько секунд."); return; }
         UUID uuid = player.getUniqueId();
         if (slot == 38) {
@@ -729,9 +733,14 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         }
         if (slot == 42) {
             if (!ready || currentRaffle == null) return;
+            boolean participating = participationState.getOrDefault(uuid, activitySessions.containsKey(uuid));
+            ParticipationSlot currentSlot = ParticipationSlot.select(participating, currentRaffle.status().equals("OPEN"),
+                    registrationOpen(currentRaffle));
+            // Do not turn a status icon from a stale menu into a delete action.
+            if (!holder.participationSlot.canClick(currentSlot)) return;
             if (!participantActionsPending.add(uuid)) return;
             String id = currentRaffle.id();
-            if (participationState.getOrDefault(uuid, activitySessions.containsKey(uuid))) {
+            if (participating) {
                 ActivitySession previousSession = activitySessions.remove(uuid);
                 if (previousSession != null) pauseSession(previousSession, System.nanoTime());
                 db(() -> storage.withdraw(id, uuid), (result, error) -> {
@@ -930,6 +939,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                 new ActivitySignalGate(giftConfig.movementMinDistance(), TimeUnit.SECONDS.toMillis(giftConfig.movementCooldownSeconds()),
                         TimeUnit.SECONDS.toMillis(giftConfig.actionCooldownSeconds()),
                         giftConfig.afkTimeoutMillis() > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : giftConfig.afkTimeoutMillis() * 2,
+                        TimeUnit.SECONDS.toMillis(giftConfig.stationaryCombatLimitSeconds()), giftConfig.stationaryCombatResetDistance(),
                         position(player.getLocation())),
                 overview.self().activeMillis(), overview.self().tickets());
         activitySessions.put(player.getUniqueId(), session);
@@ -1028,6 +1038,9 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onInteract(PlayerInteractEvent event) {
+        // A missed attack or click on a block is not productive activity. Actual
+        // damage and block breaks have their own handlers and anti-farm checks.
+        if (event.getAction() == Action.LEFT_CLICK_AIR || event.getAction() == Action.LEFT_CLICK_BLOCK) return;
         if (event.getClickedBlock() != null || (event.getItem() != null && event.getItem().getType() != Material.AIR)) {
             String target = event.getClickedBlock() != null ? blockKey(event.getClickedBlock()) : "item:" + event.getItem().getType() + ":" + event.getAction();
             signalAction(event.getPlayer(), Signal.INTERACT, ActivitySignalGate.Action.INTERACTION, target);
@@ -1131,7 +1144,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         if (!(event.getView().getTopInventory().getHolder() instanceof GiftHolder holder)) return;
         event.setCancelled(true);
         if (!holder.owner.equals(uuid) || currentRaffle == null || !holder.raffleId.equals(currentRaffle.id()) || event.getRawSlot() < 0 || event.getRawSlot() >= event.getView().getTopInventory().getSize()) return;
-        if (holder.kind == HolderKind.MAIN) handleMainClick(player, event.getRawSlot());
+        if (holder.kind == HolderKind.MAIN) handleMainClick(player, event.getRawSlot(), holder);
         else if (holder.kind == HolderKind.CONTACT_CONFIRM) {
             if (event.getRawSlot() == 11) savePendingContact(player);
             else if (event.getRawSlot() == 15) {
@@ -1433,13 +1446,15 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
         private final UUID owner;
         private final String raffleId;
         private Inventory inventory;
+        private ParticipationSlot participationSlot = ParticipationSlot.REGISTRATION_CLOSED;
         private GiftHolder(HolderKind kind, UUID owner, String raffleId) { this.kind = kind; this.owner = owner; this.raffleId = raffleId; }
         @Override public Inventory getInventory() { return inventory; }
     }
 
     private record GiftConfig(String raffleName, long startsAt, long endsAt, long ticketIntervalMillis, long ticketsPerInterval,
                               long afkTimeoutMillis, int checkpointSeconds, double movementMinDistance, int movementCooldownSeconds,
-                              int actionCooldownSeconds, Set<String> allowedWorlds, long contactRetentionDays,
+                              int actionCooldownSeconds, int stationaryCombatLimitSeconds, double stationaryCombatResetDistance,
+                              Set<String> allowedWorlds, long contactRetentionDays,
                               String menuTitle, String backgroundMaterial, Map<String, String> menuIcons,
                               int rouletteDurationSeconds, int roulettePauseSeconds, BarColor barColor, BarStyle barStyle,
                               boolean reverseRevealOrder,
@@ -1481,6 +1496,12 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
             for (int i = 0; i < prizes.size(); i++) if (prizes.get(i).place() != i + 1) throw new IllegalArgumentException("Номера призов должны идти подряд с 1");
             Set<String> worlds = new HashSet<>();
             for (String world : config.getStringList("activity.allowed-worlds")) worlds.add(world.toLowerCase(Locale.ROOT));
+            int combatLimit = config.getInt("activity.stationary-combat-limit-seconds", 600);
+            double combatResetDistance = config.getDouble("activity.stationary-combat-reset-distance", 8.0);
+            if (combatLimit < 0 || !Double.isFinite(combatResetDistance) || combatResetDistance < 1
+                    || combatResetDistance > 128) {
+                throw new IllegalArgumentException("Лимит боя должен быть >= 0, дистанция восстановления 1–128 блоков");
+            }
             Map<String, String> menuIcons = new HashMap<>();
             Map<String, String> defaultIcons = Map.ofEntries(
                     Map.entry("raffle", "NETHER_STAR"), Map.entry("tickets", "SNOWBALL"),
@@ -1488,7 +1509,7 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                     Map.entry("progress", "CLOCK"), Map.entry("end-date", "CLOCK"),
                     Map.entry("contact", "WRITABLE_BOOK"), Map.entry("consent-yes", "LIME_DYE"),
                     Map.entry("consent-no", "GRAY_DYE"), Map.entry("join", "EMERALD"),
-                    Map.entry("closed", "BARRIER"), Map.entry("leave", "BARRIER"),
+                    Map.entry("closed", "BARRIER"), Map.entry("participating", "EMERALD"),
                     Map.entry("refresh", "SUNFLOWER"));
             for (Map.Entry<String, String> entry : defaultIcons.entrySet()) {
                 String icon = config.getString("menu.icons." + entry.getKey(), entry.getValue());
@@ -1517,7 +1538,8 @@ public final class Main extends JavaPlugin implements Listener, CommandExecutor 
                         Math.max(5, config.getInt("activity.checkpoint-seconds", 20)),
                         Math.max(0.25, config.getDouble("activity.movement-min-distance", 1.25)),
                         Math.max(1, config.getInt("activity.movement-cooldown-seconds", 3)),
-                        Math.max(1, config.getInt("activity.action-cooldown-seconds", 2)), Set.copyOf(worlds),
+                        Math.max(1, config.getInt("activity.action-cooldown-seconds", 2)),
+                        combatLimit, combatResetDistance, Set.copyOf(worlds),
                         Math.max(1, config.getLong("privacy.contact-retention-days", 90)),
                         config.getString("menu.title", "&5✦ &bНовогодний розыгрыш &5✦"),
                         config.getString("menu.background", "BLACK_STAINED_GLASS_PANE"),
